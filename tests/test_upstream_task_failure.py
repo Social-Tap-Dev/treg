@@ -12,7 +12,7 @@ from treg import archive
 from treg.application.call import service as call_service
 from treg.config import get_settings
 from treg.domain.catalog import store as catalog_store
-from treg.domain.catalog.results import classify, fails_expect
+from treg.domain.catalog.results import classify, fails_expect, judged_outcome
 from test_routing import _relay_by_provider
 
 EP = "dataforseo.google.serp.organic"
@@ -32,8 +32,27 @@ def _task_failed(doc: dict, code: int = 40101, message: str = "Internal SE Serve
     return doc
 
 
+def _no_results(doc: dict) -> dict:
+    """DataForSEO's billed empty-answer code: HTTP 200, task 40102, result_count 1, items null."""
+    doc = copy.deepcopy(doc)
+    doc["tasks_error"] = 0
+    task = doc["tasks"][0]
+    task.update(status_code=40102, status_message="No Search Results.", result_count=1)
+    task["result"][0].update(items_count=0, items=None)
+    return doc
+
+
+def _null_items_ok(doc: dict) -> dict:
+    """HTTP 200, task 20000, with result[0].items set to null instead of an empty list."""
+    doc = copy.deepcopy(doc)
+    doc["tasks"][0]["result"][0].update(items_count=0, items=None)
+    return doc
+
+
 FOUND = _example(EP)
 FAILED = _task_failed(FOUND)
+NO_RESULTS = _no_results(FOUND)
+NULL_ITEMS_OK = _null_items_ok(FOUND)
 
 
 def test_a_failed_expect_rule_is_never_a_found_answer():
@@ -46,6 +65,17 @@ def test_a_failed_expect_rule_is_never_a_found_answer():
     assert fails_expect(EP, json.dumps(FOUND).encode()) is None
     assert fails_expect(EP, b"not json") is None, "an unreadable body is not judged"
 
+
+def test_a_billed_no_results_task_is_an_empty_answer_not_a_failure():
+    for doc in (NO_RESULTS, NULL_ITEMS_OK):
+        raw = json.dumps(doc).encode()
+        assert fails_expect(EP, raw) is None
+        res = classify(EP, 200, raw)
+        assert res.state == "empty" and res.hit is False
+        assert judged_outcome(EP, 200, raw) == "miss"
+    failed_raw = json.dumps(FAILED).encode()
+    assert classify(EP, 200, failed_raw).reason == "expect_failed"
+    assert judged_outcome(EP, 200, failed_raw) == "error"
 
 
 def test_a_value_the_expect_rule_lists_as_a_miss_is_an_answer(monkeypatch):
@@ -89,6 +119,24 @@ async def test_a_task_failure_is_charged_as_reported_flagged_and_never_replayed(
     # A found answer is still archived and served as before.
     third = await clients.post(f"/call/{EP}", json=body)
     assert len(seen) == 2 and third.headers.get("x-treg-cache") == "hit" and third.json() == FOUND
+
+
+async def test_a_no_results_task_is_charged_as_reported_and_never_served_from_the_archive(
+    clients, dfs_platform, monkeypatch
+):
+    seen = []
+    body = [{"keyword": "qzxv-no-results-probe", "location_code": 2840, "language_code": "en"}]
+    monkeypatch.setattr(call_service, "relay", _relay_by_provider(
+        {"dataforseo": [(200, NO_RESULTS), (200, FOUND)]}, seen))
+    first = await clients.post(f"/call/{EP}", json=body)
+    await archive.drain()
+    assert first.status_code == 200 and first.json() == NO_RESULTS, "the body is relayed untouched"
+    assert first.headers["x-treg-cost-micro"] == "2000", "settles on what the provider reported"
+    assert "x-treg-upstream-failed" not in first.headers
+    second = await clients.post(f"/call/{EP}", json=body)
+    await archive.drain()
+    assert len(seen) == 2 and second.headers.get("x-treg-cache") != "hit"
+    assert second.json() == FOUND
 
 
 async def test_the_router_treats_a_task_failure_as_a_miss_and_asks_the_next_provider(clients, dfs_platform, monkeypatch):
